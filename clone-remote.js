@@ -1,84 +1,90 @@
-#!/usr/bin/env node
-// clone-remote.js — cria uma copia DE VERDADE de um remoto IR aprendido
-// (DIY) no Smart Controle Universal, a partir do arquivo de backup
-// (ex.: fujitsu-quarto-botoes-completo.json).
+// clone-remote.js — cria uma copia REAL de um remoto IR aprendido (DIY)
+// dentro do app Positivo Casa Inteligente, via API mobile da Tuya.
 //
-// Fluxo:
-//   1. Le o backup: nome do remoto, gateway, e os 111 botoes com o codigo IR
-//      (dps[7] em base64 -> compressPulse em hex, formato que a API espera).
-//   2. Chama a API mobile `tuya.m.infrared.learn.save` com
-//      { infrared_id: <gateway>, codes: [{ name, key_name, code }] }
-//      (formato do SDK Tuya: infrared.learningCodeSave — salva os codigos
-//      aprendidos e devolve o remote_id da copia).
-//   3. Lista os remotos do gateway para confirmar a copia e testa um botao.
+// METODO (descoberto lendo o APK do Positivo 6.2.0, 2026-12-12):
+// A criacao de um remoto DIY NAO usa `tuya.m.infrared.learn.save`.
+// Ela usa `tuya.m.infrared.data.bind` v1.0 com postData:
+//   { gwId, vender: '3', productId, irDataJSON }
+// onde irDataJSON e uma STRING JSON:
+//   { brandId: 0, brandName: '', cityId: 0, devName: '<nome da copia>',
+//     devTypeId: 999, productId: '<mesmo>', remoteId: <timestamp em segundos>,
+//     remoteName: '<nome da copia>', spId: 0, type: 1,
+//     rid: <mesmo timestamp>,
+//     keys: [{ id, fid, pulse, fname, fkey }, ...] }
+//   - type e forcado para 1 se for 0; rid = remoteId = timestamp atual em s.
+//   - cada botao de keys vem do `tuya.m.infrared.learn.get` do remoto origem:
+//     id = k.id, fid = k.keyId, pulse = k.compressPulse (hex),
+//     fname = k.keyName, fkey = k.key (timestamp string).
+//   - o retorno do bind e o devId do novo remoto (string).
+// Testado 2026-12-12: copiou "fujitsu quarto" (111 botoes) para
+// "fujitsu quarto - copia" e o botao "auto 21" enviado pela copia ligou o ar.
 //
-// Uso:
-//   node clone-remote.js [arquivo-backup.json] [nome-da-copia]
+// BONUS: `tuya.m.infrared.learn.save` v1.0 existe, mas grava UM botao so
+// num remoto que ja existe. O campo que faltava era `learningKeyJSON`,
+// uma string JSON {"id":...,"fid":...,"pulse":...,"fname":...,"fkey":...},
+// com postData {gwId, learningKeyJSON, subDevId, vender:'3'}.
+// Ver addButtonToRemote() abaixo.
 //
-//   node clone-remote.js /caminho/fujitsu-quarto-botoes-completo.json "fujitsu quarto - copia"
-//
-// Estado (2026-12-11): a acao `tuya.m.infrared.learn.save` EXISTE na API
-// mobile (outras acoes inventadas devolvem API_OR_API_VERSION_WRONG, esta
-// devolve REMOTE_API_PARAM_ALL_INPUT_LOSS), mas o servidor rejeita todos
-// os formatos de parametro testados ate agora com esse erro:
-//   infrared_id / infraredId + codes, gwId/devId/subDevId/vender + codes,
-//   codes como array ou string JSON, {params:{...}} / {data:{...}}, v1.0.
-// Provavelmente o app envia os parametros em outro formato (ou exige uma
-// sessao de aprendizado ativa antes do save). Para fechar, falta capturar
-// a requisicao real do app (APK / trafego) ou criar o remoto DIY uma vez
-// no app e comparar o que ele envia. O script ja deixa tudo pronto para
-// quando o formato exato for conhecido: basta ajustar buildSaveParams().
-require('dotenv').config();
-const fs = require('fs');
-const { getSession, api, listDevices } = require('./lib/positivo-client');
+// Uso: node clone-remote.js [nome-remoto-origem] [nome-da-copia]
+//   ex.: node clone-remote.js "fujitsu quarto" "fujitsu quarto - copia"
 
-function b64ToHex(b64) {
-  return Buffer.from(b64, 'base64').toString('hex');
-}
+const { getSession, api, findRemote } = require('./lib/positivo-client');
 
-// Converte um botao do backup para o formato { name, key_name, code }
-// do learningCodeSave. `name` e um timestamp (o app usa o instante do
-// aprendizado); `code` e o compressPulse em hex.
-function toLearnCode(button, index) {
-  const hex = b64ToHex(button.dps['7']);
-  return {
-    name: String(Date.now() + index),
-    key_name: (button.nome || '').trim(),
-    code: hex,
+async function cloneRemote(sid, srcName, copyName) {
+  const { gateway, remote } = await findRemote(sid, srcName);
+  const gw = gateway.deviceId;
+  const keys = await api('tuya.m.infrared.learn.get', { devId: gw, gwId: gw, subDevId: remote.devId, vender: '3' }, sid);
+  console.log(`origem: ${srcName} | botoes: ${keys.length} | gateway: ${gateway.name}`);
+  const ts = Math.floor(Date.now() / 1000);
+  const irData = {
+    brandId: 0, brandName: '', cityId: 0, devName: copyName, devTypeId: 999,
+    productId: gateway.productId || 'lwpag3bu0faaowlj',
+    remoteId: ts, remoteName: copyName, spId: 0, type: 1, rid: ts,
+    keys: keys.map(k => ({ id: k.id, fid: k.keyId, pulse: k.compressPulse, fname: k.keyName, fkey: k.key })),
   };
+  const postData = { gwId: gw, vender: '3', productId: irData.productId, irDataJSON: JSON.stringify(irData) };
+  let newDevId = null;
+  for (const action of ['tuya.m.infrared.data.bind', 'thing.m.infrared.data.bind']) {
+    try {
+      newDevId = await api(action, postData, sid, '1.0');
+      console.log(`copia criada via ${action}: novo devId ${newDevId}`);
+      break;
+    } catch (e) { console.log(`${action} -> ${e.message}`); }
+  }
+  if (!newDevId) throw new Error('data.bind falhou nos dois prefixos');
+  return newDevId;
 }
 
-function buildSaveParams(backup, copyName) {
-  return {
-    infrared_id: backup.gatewayDeviceId,
-    codes: backup.botoes.map((b, i) => toLearnCode(b, i)),
-    // Nome da copia: o SDK nao documenta remote_name no save; o app
-    // provavelmente renomeia depois via record.update. Guardado aqui
-    // para uso futuro.
-    _copyName: copyName,
-  };
+// Adiciona UM botao aprendido a um remoto DIY que ja existe.
+async function addButtonToRemote(sid, remoteName, button) {
+  const { gateway, remote } = await findRemote(sid, remoteName);
+  const learningKeyJSON = JSON.stringify({
+    id: button.id, fid: button.keyId, pulse: button.compressPulse,
+    fname: button.keyName, fkey: button.key,
+  });
+  for (const action of ['tuya.m.infrared.learn.save', 'thing.m.infrared.learn.save']) {
+    try {
+      const r = await api(action, { gwId: gateway.deviceId, learningKeyJSON, subDevId: remote.devId, vender: '3' }, sid, '1.0');
+      console.log(`botao adicionado via ${action}:`, JSON.stringify(r));
+      return r;
+    } catch (e) { console.log(`${action} -> ${e.message}`); }
+  }
+  throw new Error('learn.save falhou nos dois prefixos');
 }
 
-async function main() {
-  const backupFile = process.argv[2] || '/home/hatch/workspace/positivo/fujitsu-quarto-botoes-completo.json';
-  const copyName = process.argv[3] || 'fujitsu quarto - copia';
-  const backup = JSON.parse(fs.readFileSync(backupFile, 'utf8'));
-  console.log(`Backup: ${backup.remoto} (${backup.total} botoes) | gateway: ${backup.gateway}`);
-  console.log(`Criando copia "${copyName}" via tuya.m.infrared.learn.save ...`);
-
-  const sid = await getSession({ quiet: true });
-  const params = buildSaveParams(backup, copyName);
-  const { _copyName, ...saveParams } = params;
-  const result = await api('tuya.m.infrared.learn.save', saveParams, sid);
-  console.log('Resposta do save:', JSON.stringify(result));
-
-  // Confirmar: listar remotos do gateway
-  const devices = await listDevices(sid);
-  const gateway = devices.find(d => d.deviceId === backup.gatewayDeviceId);
-  const remotes = await api('tuya.m.device.sub.list', { meshId: gateway.deviceId }, sid);
-  console.log(`Remotos no gateway agora: ${remotes.length}`);
-  for (const r of remotes) console.log('  -', r.name, r.devId);
-  console.log('\nCopia criada. remote_id:', result.remote_id || result.remoteId || JSON.stringify(result));
+if (require.main === module) {
+  (async () => {
+    const srcName = process.argv[2] || 'fujitsu quarto';
+    const copyName = process.argv[3] || (srcName + ' - copia');
+    const sid = await getSession({ quiet: true });
+    await cloneRemote(sid, srcName, copyName);
+    // confere se a copia apareceu
+    const { listDevices, listAllRemotes } = require('./lib/positivo-client');
+    const devices = await listDevices(sid, { quiet: true });
+    const all = await listAllRemotes(sid, devices);
+    const found = all.flatMap(g => g.remotes).find(r => r.name.trim() === copyName);
+    console.log(found ? `confirmado: "${copyName}" no gateway ${found.gatewayName || ''}` : 'copia nao apareceu na listagem — confira no app');
+  })().catch(e => { console.error('ERRO', e.message); process.exit(1); });
 }
 
-main().catch((err) => { console.error('ERRO', err.message); process.exit(1); });
+module.exports = { cloneRemote, addButtonToRemote };
